@@ -1,0 +1,7 @@
+{
+  "uuid": "voice-isolation@local",
+  "name": "Voice Isolation",
+  "description": "Toggle the filtered microphone from Quick Settings.",
+  "shell-version": ["51"],
+  "version": 1
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+uuid='voice-isolation@local'
+destination="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$uuid"
+install -d -- "$destination"
+install -m 644 -- gnome-extension/{metadata.json,extension.js} "$destination/"
+printf '%s\n' "$PWD" > "$destination/backend-path"
+
+if gnome-extensions enable "$uuid" 2>/dev/null; then
+    echo 'Open Quick Settings and select Voice Isolation.'
+else
+    echo 'Extension files installed. Log out and back in, then run:'
+    echo "  gnome-extensions enable $uuid"
+fi

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+if [[ $(uname -m) != x86_64 ]]; then
+    echo 'This installer uses the x86-64 plugin. See README.md for manual setup.' >&2
+    exit 1
+fi
+
+if ! pactl info >/dev/null; then
+    echo 'Run this installer from a terminal in your Fedora GNOME session.' >&2
+    exit 1
+fi
+
+plugin="$PWD/.voice-isolation/librnnoise_ladspa.so"
+if [[ ! -f "$plugin" ]]; then
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    curl --fail --silent --show-error --location --retry 2 \
+        'https://github.com/werman/noise-suppression-for-voice/releases/download/v1.22/linux-rnnoise.zip' \
+        --output "$work/linux-rnnoise.zip"
+    printf '%s  %s\n' df97df45a4ce81709ec20db75d3f771e4fcad33c5b863d1c29a87e9a49f186aa \
+        "$work/linux-rnnoise.zip" | sha256sum --check --status
+    python3 - "$work/linux-rnnoise.zip" "$plugin" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from zipfile import ZipFile
+
+archive, plugin = sys.argv[1:]
+destination = Path(plugin)
+with ZipFile(archive) as release:
+    matches = [name for name in release.namelist() if Path(name).name == destination.name]
+    if len(matches) != 1:
+        sys.exit("Could not identify the LADSPA plugin in the release archive.")
+    destination.parent.mkdir(exist_ok=True)
+    with release.open(matches[0]) as source, NamedTemporaryFile(dir=destination.parent) as output:
+        shutil.copyfileobj(source, output)
+        output.flush()
+        # Copy within the same directory so the library is only published when complete.
+        staging = Path(output.name + ".so")
+        os.link(output.name, staging)
+        staging.replace(destination)
+PY
+fi
+
+./voice-isolation on --plugin "$plugin" --make-default "$@"
+echo 'Voice Isolation is now the default microphone.'
