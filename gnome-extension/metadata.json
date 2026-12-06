@@ -1,7 +1,8 @@
 {
-  "uuid": "voice-isolation@local",
+  "uuid": "voice-isolation@suhasrahul",
   "name": "Voice Isolation",
-  "description": "Toggle the filtered microphone from Quick Settings.",
+  "description": "Remove background noise from your microphone with one click in Quick Settings.\n\nAdds a filtered \"Voice Isolation\" microphone using PipeWire and makes it the default input. Uses RNNoise when its LADSPA plugin (librnnoise_ladspa.so) is installed, otherwise PipeWire's built-in WebRTC noise suppression. All audio is processed locally.",
   "shell-version": ["51"],
+  "url": "https://github.com/suhasrahul/voice-isolation",
   "version": 1
 }

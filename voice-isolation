@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Expose an RNNoise microphone through Fedora's PipeWire PulseAudio server."""
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Expose a noise-suppressed microphone through Fedora's PipeWire server."""
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 SOURCE = "fedora_voice_isolation"
-MODULE = "module-ladspa-source"
 UNIT = "fedora-voice-isolation.service"
-STATE = Path(__file__).resolve().parent / ".voice-isolation"
+PLUGIN = "librnnoise_ladspa.so"
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "voice-isolation"
 
 
 def run(*args, check=True):
@@ -30,13 +32,30 @@ def sources():
     return json.loads(pactl("--format=json", "list", "sources"))
 
 
-def start_filter(plugin, mic):
-    config = STATE / "filter-chain.conf"
-    config.parent.mkdir(exist_ok=True)
-    base = Path("/usr/share/pipewire/filter-chain.conf").read_text()
-    before, after = base.rsplit("]", 1)
-    config.write_text(before + f"""
-    {{ name = libpipewire-module-filter-chain
+def plugin_dirs():
+    from_env = [d for d in os.environ.get("LADSPA_PATH", "").split(":") if d]
+    return [*from_env, str(Path.home() / ".ladspa"), "/usr/local/lib64/ladspa",
+            "/usr/local/lib/ladspa", "/usr/lib64/ladspa", "/usr/lib/ladspa"]
+
+
+def find_plugin():
+    for directory in plugin_dirs():
+        path = Path(directory) / PLUGIN
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def build_config(mic, plugin):
+    """Must match buildConfig() in gnome-extension/backend.js."""
+    capture = f"""capture.props = {{
+                node.name = "capture.{SOURCE}"
+                node.passive = true
+                node.dont-fallback = true
+                target.object = {json.dumps(mic, ensure_ascii=False)}
+            }}"""
+    if plugin:
+        filter_module = f"""{{ name = libpipewire-module-filter-chain
         args = {{
             node.description = "Voice Isolation"
             media.name = "Voice Isolation"
@@ -45,32 +64,70 @@ def start_filter(plugin, mic):
             filter.graph = {{
                 nodes = [
                     {{ type = ladspa
-                       name = rnnoise
-                       plugin = {json.dumps(str(plugin), ensure_ascii=False)}
-                       label = noise_suppressor_mono
-                       control = {{ "VAD Threshold (%)" = 0 }}
+                      name = rnnoise
+                      plugin = {json.dumps(plugin, ensure_ascii=False)}
+                      label = noise_suppressor_mono
+                      control = {{ "VAD Threshold (%)" = 0 }}
                     }}
                 ]
             }}
-            capture.props = {{
-                node.name = "capture.{SOURCE}"
-                node.passive = true
-                node.dont-fallback = true
-                target.object = {json.dumps(mic, ensure_ascii=False)}
-            }}
+            {capture}
             playback.props = {{
                 node.name = "{SOURCE}"
                 media.class = Audio/Source
             }}
         }}
-    }}
-]""" + after)
-    run("systemd-run", "--user", "--collect", f"--unit={UNIT}",
-        "--setenv=PIPEWIRE_DEBUG=2", "/usr/bin/pipewire", "-c", str(config))
+    }}"""
+    else:
+        filter_module = f"""{{ name = libpipewire-module-echo-cancel
+        args = {{
+            library.name = aec/libspa-aec-webrtc
+            monitor.mode = true
+            audio.rate = 48000
+            audio.channels = 1
+            audio.position = [ MONO ]
+            aec.args = {{
+                webrtc.high_pass_filter = true
+                webrtc.noise_suppression = true
+                webrtc.voice_detection = true
+                webrtc.gain_control = false
+            }}
+            {capture}
+            source.props = {{
+                node.name = "{SOURCE}"
+                node.description = "Voice Isolation"
+                media.class = Audio/Source
+            }}
+        }}
+    }}"""
+    return f"""context.properties = {{ log.level = 2 }}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt args = {{ }} flags = [ ifexists nofail ] }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {filter_module}
+]
+"""
+
+
+def unit_active():
+    return not run("systemctl", "--user", "is-active", "--quiet", UNIT, check=False).returncode
+
+
+def start_filter(plugin, mic):
+    STATE.mkdir(parents=True, exist_ok=True)
+    config = STATE / "filter-chain.conf"
+    config.write_text(build_config(mic, plugin))
+    run("systemd-run", "--user", "--collect", f"--unit={UNIT}", "/usr/bin/pipewire", "-c", str(config))
     for _ in range(50):
         if any(source["name"] == SOURCE for source in sources()):
             return
-        if run("systemctl", "--user", "is-active", "--quiet", UNIT, check=False).returncode:
+        if not unit_active():
             break
         time.sleep(0.1)
     run("systemctl", "--user", "stop", UNIT, check=False)
@@ -82,7 +139,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     enable = commands.add_parser("on", help="Create the Voice Isolation input")
-    enable.add_argument("--plugin", required=True, type=Path, help="Path to librnnoise_ladspa.so")
+    enable.add_argument("--plugin", type=Path,
+                        help=f"Path to {PLUGIN} (default: search LADSPA folders, else use WebRTC)")
     enable.add_argument("--mic", help="Input name from the mics command (default: system input)")
     enable.add_argument("--make-default", action="store_true", help="Use Voice Isolation as the default input")
     commands.add_parser("off", help="Remove the Voice Isolation input")
@@ -106,27 +164,27 @@ def main():
             mic = previous.read_text().strip()
             if mic in available and pactl("get-default-source") == SOURCE:
                 pactl("set-default-source", mic)
-        if not run("systemctl", "--user", "is-active", "--quiet", UNIT, check=False).returncode:
+        if unit_active():
             run("systemctl", "--user", "stop", UNIT)
-        modules = json.loads(pactl("--format=json", "list", "modules"))
-        for module in modules:
-            if (module["name"] == MODULE
-                    and (module.get("argument") or "").startswith(f"source_name={SOURCE} ")):
-                pactl("unload-module", str(module["index"]))
         previous.unlink(missing_ok=True)
         print("Voice Isolation is off")
     else:
         default = pactl("get-default-source")
         if SOURCE not in available:
-            plugin = args.plugin.expanduser().resolve()
-            if not plugin.is_file():
-                raise RuntimeError(f"Plugin file not found: {plugin}")
+            if args.plugin:
+                plugin = args.plugin.expanduser().resolve()
+                if not plugin.is_file():
+                    raise RuntimeError(f"Plugin file not found: {plugin}")
+                plugin = str(plugin)
+            else:
+                plugin = find_plugin()
             mic = args.mic or default
             if mic not in available or mic == SOURCE or mic.endswith(".monitor"):
                 raise RuntimeError("Choose a microphone from the mics command with --mic.")
             start_filter(plugin, mic)
+            print(f"Using {'RNNoise' if plugin else 'WebRTC'} noise suppression.")
         if args.make_default and default != SOURCE:
-            STATE.mkdir(exist_ok=True)
+            STATE.mkdir(parents=True, exist_ok=True)
             (STATE / "previous-source").write_text(default + "\n")
             pactl("set-default-source", SOURCE)
         print("Voice Isolation is on. Select it as your microphone.")

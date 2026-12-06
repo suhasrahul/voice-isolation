@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Installs the RNNoise plugin into ~/.ladspa, where both the command-line tool
+# and the GNOME extension find it, then turns Voice Isolation on.
 set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-if [[ $(uname -m) != x86_64 ]]; then
-    echo 'This installer uses the x86-64 plugin. See README.md for manual setup.' >&2
-    exit 1
-fi
-
 if ! pactl info >/dev/null; then
     echo 'Run this installer from a terminal in your Fedora GNOME session.' >&2
     exit 1
 fi
 
-plugin="$PWD/.voice-isolation/librnnoise_ladspa.so"
+plugin="$HOME/.ladspa/librnnoise_ladspa.so"
 if [[ ! -f "$plugin" ]]; then
+    if [[ $(uname -m) != x86_64 ]]; then
+        echo 'The RNNoise download is x86-64 only. See README.md for manual setup.' >&2
+        exit 1
+    fi
     work=$(mktemp -d)
     trap 'rm -rf -- "$work"' EXIT
     curl --fail --silent --show-error --location --retry 2 \
@@ -35,7 +37,7 @@ with ZipFile(archive) as release:
     matches = [name for name in release.namelist() if Path(name).name == destination.name]
     if len(matches) != 1:
         sys.exit("Could not identify the LADSPA plugin in the release archive.")
-    destination.parent.mkdir(exist_ok=True)
+    destination.parent.mkdir(parents=True, exist_ok=True)
     with release.open(matches[0]) as source, NamedTemporaryFile(dir=destination.parent) as output:
         shutil.copyfileobj(source, output)
         output.flush()

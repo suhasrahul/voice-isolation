@@ -1,7 +1,8 @@
 """Tests for the voice-isolation command.
 
 Unit tests replace pactl and systemd with a fake audio server, so they run
-anywhere. Set VOICE_ISOLATION_LIVE=1 to also run the live test, which turns
+anywhere. They also run the GNOME extension's tests with gjs when it is
+installed. Set VOICE_ISOLATION_LIVE=1 to also run the live test, which turns
 the real filter off and on in your desktop session.
 """
 
@@ -10,6 +11,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import shutil
 import os
 import subprocess
 import sys
@@ -78,7 +80,8 @@ class VoiceIsolationTests(unittest.TestCase):
         self.plugin = self.state / "librnnoise_ladspa.so"
         self.plugin.write_bytes(b"")
         for patch in (mock.patch.object(vi, "run", self.audio.run),
-                      mock.patch.object(vi, "STATE", self.state / "state")):
+                      mock.patch.object(vi, "STATE", self.state / "state"),
+                      mock.patch.object(vi, "plugin_dirs", lambda: [str(self.state)])):
             patch.start()
             self.addCleanup(patch.stop)
 
@@ -98,8 +101,6 @@ class VoiceIsolationTests(unittest.TestCase):
         self.audio.sources.append(vi.SOURCE)
         self.assertEqual(self.cli("mics"), f"{self.MIC}\t{self.MIC.title()}")
 
-    @unittest.skipUnless(Path("/usr/share/pipewire/filter-chain.conf").is_file(),
-                         "needs PipeWire's filter-chain.conf")
     def test_on_creates_filter_and_makes_it_default(self):
         self.cli("on", "--plugin", str(self.plugin), "--make-default")
         self.assertIn(vi.SOURCE, self.audio.sources)
@@ -110,8 +111,19 @@ class VoiceIsolationTests(unittest.TestCase):
         self.assertIn(f'target.object = "{self.MIC}"', config)
         self.assertIn("noise_suppressor_mono", config)
 
-    @unittest.skipUnless(Path("/usr/share/pipewire/filter-chain.conf").is_file(),
-                         "needs PipeWire's filter-chain.conf")
+    def test_on_falls_back_to_webrtc_without_rnnoise(self):
+        self.plugin.unlink()
+        self.cli("on", "--make-default")
+        config = (self.state / "state/filter-chain.conf").read_text()
+        self.assertIn("aec/libspa-aec-webrtc", config)
+        self.assertNotIn("ladspa", config)
+        self.assertEqual(self.audio.default, vi.SOURCE)
+
+    def test_on_finds_installed_rnnoise(self):
+        self.cli("on")
+        config = (self.state / "state/filter-chain.conf").read_text()
+        self.assertIn(json.dumps(str(self.plugin)), config)
+
     def test_off_restores_previous_microphone(self):
         self.cli("on", "--plugin", str(self.plugin), "--make-default")
         self.assertEqual(self.cli("off"), "Voice Isolation is off")
@@ -138,6 +150,24 @@ class VoiceIsolationTests(unittest.TestCase):
             self.cli("on", "--plugin", str(self.state / "missing.so"))
 
 
+@unittest.skipUnless(shutil.which("gjs"), "needs gjs")
+class ExtensionTests(unittest.TestCase):
+    def gjs(self, *args):
+        return subprocess.run(["gjs", "-m", str(ROOT / "tests/test_backend.js"), *args],
+                              capture_output=True, text=True)
+
+    def test_extension_backend(self):
+        result = self.gjs()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_extension_and_cli_write_the_same_config(self):
+        for plugin in ("", "/usr/lib64/ladspa/librnnoise_ladspa.so"):
+            with self.subTest(plugin=plugin or "WebRTC"):
+                result = self.gjs("--config", 'mic "quoted"', plugin)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, vi.build_config('mic "quoted"', plugin or None) + "\n")
+
+
 @unittest.skipUnless(os.environ.get("VOICE_ISOLATION_LIVE") == "1",
                      "set VOICE_ISOLATION_LIVE=1 to test the real audio server")
 class LiveTest(unittest.TestCase):
@@ -158,6 +188,28 @@ class LiveTest(unittest.TestCase):
         finally:
             if not was_on:
                 self.sh("./voice-isolation", "off")
+
+    @unittest.skipUnless(shutil.which("gjs"), "needs gjs")
+    def test_extension_backend_with_webrtc(self):
+        """Runs the extension's own code, forcing the WebRTC fallback."""
+        script = (
+            "import {Backend} from '../gnome-extension/backend.js';"
+            "const b = new Backend({dirs: []});"
+            "await b.off(); print(await b.isOn());"
+            "await b.on(); print(await b.isOn());"
+            "await b.off(); print(await b.isOn());"
+        )
+        was_on = self.sh("./voice-isolation", "status") == "Voice Isolation is on"
+        mic = self.sh("pactl", "get-default-source")
+        try:
+            path = ROOT / "tests/.live.js"
+            path.write_text(script)
+            self.assertEqual(self.sh("gjs", "-m", str(path)).split(), ["false", "true", "false"])
+            self.assertEqual(self.sh("pactl", "get-default-source"), mic)
+        finally:
+            (ROOT / "tests/.live.js").unlink(missing_ok=True)
+            if was_on:
+                self.sh("./setup-voice-isolation")
 
 
 if __name__ == "__main__":
